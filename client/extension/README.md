@@ -4,16 +4,17 @@ Superset extension for any service that implements the Semantic Layer REST API
 documented in this repository's `SPEC.md`. It supports OAuth2 authorization-code
 authentication and access tokens.
 
-The extension keeps OAuth2 client configuration in the encrypted semantic
-layer configuration and stores each user's access and refresh tokens in
-Superset's backend-only extension secret storage. Tokens are scoped by the
-extension, Superset user, API URL, and OAuth2 client ID; they are not
-tied to a semantic-layer UUID and are never exposed to browser code.
+Superset manages personal OAuth authorization, PKCE, one-use state, token
+exchange, encrypted storage and serialized refresh. Credentials are isolated by
+active metastore, extension, user, semantic-layer UUID and credential generation.
+The extension receives `OAuth2Credentials` from the host for queries and schema
+discovery; it does not read token storage or register an OAuth callback.
 
-The extension targets the Superset provider SDK with host-supplied
-`transport`, `readiness`, `context`, and `cache_token` arguments. Hierarchy
-discovery runs only with resolved credentials. Semantic API requests use the
-host transport, the configured timeout, and a 64 MiB response limit.
+This extension requires the Superset SDK with `OAuth2Config`,
+`OAuth2Credentials` and `ExecutionMethod.PERSONAL_OAUTH2`. Manual access-token
+connections continue using `ExecutionMethod.CONNECTION`. Hierarchy discovery
+runs only with resolved credentials. Semantic API requests use the host
+transport, the configured timeout, and a 64 MiB response limit.
 
 ## Configuration
 
@@ -37,25 +38,28 @@ The extension does not use the older `/views/list` route.
 The OAuth redirect URI is:
 
 ```text
-/extensions/betodealmeida/semantic-layer-api/oauth/callback
+<Superset public origin>/api/v1/semantic_layer/oauth2/callback
 ```
 
-Register the fully-qualified URI with the OAuth2 provider.
+Register this fully qualified URI with the OAuth2 provider. Token exchanges use
+`client_secret_post`, preserving the Semantic Layer API server's form-based
+client authentication. The host supplies the PKCE verifier during code exchange.
 
-## OAuth completion
+## Connecting and testing
 
-The extension preserves Superset's same-origin `return_url` in encrypted,
-user-scoped OAuth state. After validating state and exchanging the code, the
-callback saves the token and redirects to that URL. Superset's completion page
-notifies the originating tab to refresh the configuration or retry its operation.
-The callback accepts Semantic Layer or Semantic View read permission.
-Each attempt has a separate pending record, so multiple tabs can connect without
-overwriting each other's completion URL. Invalid, expired, and replayed state
-cannot complete a connection.
+Click Connect in the semantic-layer form before Save. Superset creates a private
+draft and stores the authenticated user's tokens there. Save atomically promotes
+the draft into a saved connection; Cancel discards it. The callback notifies the
+originating tab to refresh discovery or retry its operation without returning
+tokens to the browser. Each user connects their own account.
 
-Rebuild and bundle from this directory after changing the backend, replace the
-installed `.supx`, and reload both the Superset web and worker processes.
-For a manual check, first connect and load a chart as one user. Open the same
-chart as a second user who has access to its semantic view but has not connected.
-Authorization should be requested there, and completing it should retry the
-chart without opening the Semantic Layer configuration modal.
+After upgrading from the extension-managed OAuth implementation, update the
+registered redirect URI and reconnect. Previous personal grants are not reused.
+Apply the Superset database migration before testing, and restart both web and
+worker processes after installing the new bundle.
+
+Build and bundle from this directory with `superset-extensions bundle`, replace
+the installed `.supx`, and reload Superset. For a manual check, first connect and
+load a chart as one user. Open the same chart as a second user with access to the
+semantic view who has not connected. Authorization should be requested, and
+completing it should retry the chart without opening the connection editor.
