@@ -23,26 +23,25 @@ from typing import Any
 
 from superset_core.semantic_layers.config import SemanticCredentialReadiness
 from superset_core.semantic_layers.context import (
+    ExecutionMethod,
     SemanticCredentials,
     SemanticExecutionContext,
 )
 from superset_core.semantic_layers.decorators import semantic_layer
 from superset_core.semantic_layers.layer import (
     SemanticLayer,
-    SemanticLayerAction,
-    SemanticLayerActionResult,
     SemanticLayerAuthenticationRequiredError,
 )
+from superset_core.semantic_layers.oauth2 import OAuth2Config, OAuth2Credentials
 from superset_core.semantic_layers.transport import ProviderTransport
 
 from .client import APIClient, APIClientError
 from .configuration import (
-    HIERARCHY_FIELD_PREFIX,
     APIConfiguration,
     encode_hierarchy_value,
+    HIERARCHY_FIELD_PREFIX,
     hierarchy_path_from_fields,
 )
-from .oauth import ACTION_ID, has_usable_credentials, start_authorization
 from .view import APISemanticView
 
 
@@ -61,18 +60,17 @@ def _labels(values: list[str | None]) -> list[str]:
     ]
 
 
-def _can_discover(configuration: APIConfiguration) -> bool:
+def _can_discover(
+    configuration: APIConfiguration,
+    credentials: SemanticCredentials | None = None,
+) -> bool:
+    """Use only configured connection credentials or the host's personal grant."""
     if not configuration.api_url:
         return False
     if configuration.auth_type == "access_token":
         token = configuration.access_token
         return bool(token and token.get_secret_value())
-    return bool(
-        configuration.client_id
-        and configuration.client_secret
-        and configuration.client_secret.get_secret_value()
-        and has_usable_credentials(configuration)
-    )
+    return isinstance(credentials, OAuth2Credentials) and bool(credentials.access_token)
 
 
 def _placeholder(
@@ -198,6 +196,30 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
     """Semantic-layer provider backed by the Semantic Layer REST API."""
 
     configuration_class = APIConfiguration
+    supported_execution_methods = frozenset(
+        {
+            ExecutionMethod.CONNECTION,
+            ExecutionMethod.PERSONAL_OAUTH2,
+        }
+    )
+
+    @classmethod
+    def get_oauth2_config(
+        cls,
+        configuration: APIConfiguration | None = None,
+    ) -> OAuth2Config | None:
+        """Delegate personal authorization, PKCE, storage and refresh to Superset."""
+        if configuration is None or configuration.auth_type != "oauth2":
+            return None
+        return OAuth2Config(
+            authorization_url=configuration.resolved_authorization_url,
+            token_url=configuration.resolved_token_url,
+            client_id=configuration.client_id,
+            client_secret=configuration.client_secret.get_secret_value(),
+            client_auth="client_secret_post",
+            scopes=tuple(configuration.scope.split()),
+            resource_origins=(configuration.api_url,),
+        )
 
     def __init__(
         self,
@@ -206,7 +228,18 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         cache_token: str,
         context: SemanticExecutionContext,
         transport: ProviderTransport,
+        credentials: SemanticCredentials | None = None,
     ) -> None:
+        if credentials is not None and (
+            not isinstance(credentials, OAuth2Credentials)
+            or configuration.auth_type != "oauth2"
+        ):
+            raise ValueError(
+                "Unsupported host credentials for this authentication method"
+            )
+        if configuration.auth_type == "oauth2" and credentials is None:
+            raise SemanticLayerAuthenticationRequiredError("oauth2")
+        self.credentials = credentials
         self.configuration = configuration
         self.cache_token = cache_token
         self.context = context
@@ -222,13 +255,12 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         transport: ProviderTransport,
         credentials: SemanticCredentials | None = None,
     ) -> APISemanticLayer:
-        if credentials is not None:
-            raise ValueError("Only connection credentials are supported.")
         return cls(
             APIConfiguration.model_validate(configuration),
             cache_token=cache_token,
             context=context,
             transport=transport,
+            credentials=credentials,
         )
 
     @classmethod
@@ -238,6 +270,7 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         *,
         transport: ProviderTransport,
         readiness: SemanticCredentialReadiness,
+        credentials: SemanticCredentials | None = None,
     ) -> dict[str, Any]:
         schema = APIConfiguration.model_json_schema()
         properties = schema["properties"]
@@ -273,10 +306,12 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         if (
             readiness is SemanticCredentialReadiness.RESOLVED
             and configuration
-            and _can_discover(configuration)
+            and _can_discover(configuration, credentials)
         ):
             try:
-                client = APIClient(configuration, transport=transport)
+                client = APIClient(
+                    configuration, transport=transport, credentials=credentials
+                )
                 _add_discovery_fields(
                     schema,
                     client,
@@ -317,6 +352,7 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         *,
         transport: ProviderTransport,
         readiness: SemanticCredentialReadiness,
+        credentials: SemanticCredentials | None = None,
     ) -> dict[str, Any]:
         schema: dict[str, Any] = {
             "type": "object",
@@ -327,7 +363,7 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         }
         selected, _ = _effective_path(configuration, runtime_data or {})
         if readiness is not SemanticCredentialReadiness.RESOLVED or not _can_discover(
-            configuration
+            configuration, credentials
         ):
             _add_unavailable_fields(
                 schema,
@@ -336,7 +372,7 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
                 "Complete authentication to load discovery choices.",
             )
             return schema
-        client = APIClient(configuration, transport=transport)
+        client = APIClient(configuration, transport=transport, credentials=credentials)
         _add_discovery_fields(
             schema,
             client,
@@ -347,58 +383,17 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         )
         return schema
 
-    @classmethod
-    def get_configuration_actions(
-        cls,
-        configuration: APIConfiguration | None = None,
-    ) -> list[SemanticLayerAction]:
-        if configuration and configuration.auth_type == "access_token":
-            return []
-        connected = bool(
-            configuration
-            and configuration.client_id
-            and configuration.client_secret
-            and has_usable_credentials(configuration)
-        )
-        return [
-            SemanticLayerAction(
-                id=ACTION_ID,
-                label="Connect account",
-                status="connected" if connected else "required",
-                required=True,
-                message=(
-                    "Your personal account is connected."
-                    if connected
-                    else "Connect your personal account to continue."
-                ),
-            )
-        ]
-
-    @classmethod
-    def execute_configuration_action(
-        cls,
-        action_id: str,
-        configuration: APIConfiguration | None,
-        return_url: str | None = None,
-    ) -> SemanticLayerActionResult:
-        if action_id != ACTION_ID:
-            raise ValueError(f"Unknown Semantic Layer API action: {action_id}")
-        if configuration is None:
-            raise ValueError("Complete the API configuration before connecting.")
-        if configuration.auth_type != "oauth2":
-            raise ValueError("OAuth2 is not the selected authentication method.")
-        if not configuration.client_id or not configuration.client_secret:
-            raise ValueError("Complete the OAuth2 client credentials first.")
-        return SemanticLayerActionResult(
-            redirect_url=start_authorization(configuration, return_url),
-        )
-
     def get_semantic_views(
         self,
         runtime_configuration: dict[str, Any],
     ) -> set[APISemanticView]:
         path, additional = _effective_path(self.configuration, runtime_configuration)
-        client = APIClient(self.configuration, additional, transport=self.transport)
+        client = APIClient(
+            self.configuration,
+            additional,
+            transport=self.transport,
+            credentials=self.credentials,
+        )
         return {
             APISemanticView(str(summary["name"]), client, summary)
             for summary in client.list_views(path)
@@ -411,7 +406,12 @@ class APISemanticLayer(SemanticLayer[APIConfiguration, APISemanticView]):
         additional_configuration: dict[str, Any],
     ) -> APISemanticView:
         path, additional = _effective_path(self.configuration, additional_configuration)
-        client = APIClient(self.configuration, additional, transport=self.transport)
+        client = APIClient(
+            self.configuration,
+            additional,
+            transport=self.transport,
+            credentials=self.credentials,
+        )
         if path and name not in {
             str(summary["name"]) for summary in client.list_views(path)
         }:
