@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 from pyarrow import types as pa_types
+from superset_core.semantic_layers.types import DimensionSelection
 
 if TYPE_CHECKING:
     from superset_core.semantic_layers.types import Dimension, Metric, SemanticResult
@@ -119,8 +120,10 @@ def column_metadata(column: Any) -> dict[str, Any] | None:
         _merge_extension(extensions, "custom", {"unit": unit})
 
     raw_attributes = raw_metadata.get("attributes")
-    attributes = _string_list(raw_attributes) if raw_attributes is not None else (
-        _column_attributes(column)
+    attributes = (
+        _string_list(raw_attributes)
+        if raw_attributes is not None
+        else (_column_attributes(column))
     )
     if attributes:
         result["attributes"] = attributes
@@ -191,7 +194,11 @@ def _split_format_metadata(
         result["preset"] = preset
 
     precision = format_metadata.get("precision")
-    if isinstance(precision, int) and not isinstance(precision, bool) and precision >= 0:
+    if (
+        isinstance(precision, int)
+        and not isinstance(precision, bool)
+        and precision >= 0
+    ):
         result["precision"] = precision
 
     scale = format_metadata.get("scale")
@@ -227,9 +234,7 @@ def _split_format_metadata(
 
 def _filter_metadata(filter_metadata: Mapping[str, Any]) -> dict[str, Any]:
     result = {
-        key: filter_metadata[key]
-        for key in _CORE_FILTER_KEYS
-        if key in filter_metadata
+        key: filter_metadata[key] for key in _CORE_FILTER_KEYS if key in filter_metadata
     }
 
     if "kind" in result and not isinstance(result["kind"], str):
@@ -245,11 +250,7 @@ def _filter_metadata(filter_metadata: Mapping[str, Any]) -> dict[str, Any]:
     if default_operator is not None and not isinstance(default_operator, str):
         result.pop("default_operator")
         default_operator = None
-    if (
-        default_operator is not None
-        and operators
-        and default_operator not in operators
-    ):
+    if default_operator is not None and operators and default_operator not in operators:
         result.pop("default_operator")
 
     if "multi" in result and not isinstance(result["multi"], bool):
@@ -299,16 +300,23 @@ def result_to_payload(result: SemanticResult) -> dict[str, Any]:
     }
 
 
-def dimension_to_payload(dimension: Dimension) -> dict[str, Any]:
+def dimension_to_payload(
+    dimension: Dimension | DimensionSelection,
+    *,
+    selection_id: str | None = None,
+) -> dict[str, Any]:
+    grain = getattr(dimension, "grain", None)
+    if isinstance(dimension, DimensionSelection):
+        dimension = dimension.dimension
     payload = {
-        "id": dimension.id,
+        "id": selection_id or dimension.id,
         "name": dimension.name,
         "type": arrow_type_name(dimension.type),
         "definition": dimension.definition,
         "description": dimension.description,
         "grain": (
-            {"name": dimension.grain.name, "representation": dimension.grain.representation}
-            if dimension.grain
+            {"name": grain.name, "representation": grain.representation}
+            if grain
             else None
         ),
     }

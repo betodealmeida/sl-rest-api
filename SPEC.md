@@ -154,15 +154,18 @@ access.
 
 `name` is the stable identifier used in endpoint paths. The optional `display_name` is a human-readable label for presentation and may be a string or `null`. Clients should fall back to `name` when `display_name` is absent, `null`, or empty. Including it in this lightweight response lets clients render view pickers without fetching every view's full metadata.
 
-Superset has the concept of [features](https://github.com/apache/superset/blob/97eafd6140085f81ec3e70c85215cd5e6a5608fb/superset-core/src/superset_core/semantic_layers/view.py#L33-L40) for semantic layers. They currently include:
+Superset has the concept of [features](https://github.com/apache/superset/blob/97eafd6140085f81ec3e70c85215cd5e6a5608fb/superset-core/src/superset_core/semantic_layers/view.py#L33-L40) for semantic layers. This specification includes:
 
 - `ADHOC_EXPRESSIONS_IN_ORDERBY`
 - `GROUP_LIMIT`
 - `GROUP_OTHERS`
+- `PERIOD_OVER_PERIOD`
 
 `GROUP_LIMIT` is a feature that allows specifying separate filter constraints for the group limit subquery. This is useful when you want to determine the top N groups using different criteria (e.g., a different time range) than the main query. For example, you might want to find the top 10 products by sales over the last 30 days, but then show daily sales for those products over the last 7 days. `GROUP_OTHERS` is an additional feature that allows the remaining categories to be grouped together in an "others" bucket. Since the implementation of these features is not trivial, they are considered optional.
 
 For `group_limit.filters`, an omitted field or `null` inherits the outer query's `filters`. An empty list ranks without filters. A nonempty list replaces the outer filters for ranking; the outer query still uses its own filters.
+
+`PERIOD_OVER_PERIOD` allows computing prior metric values and optional changes at query time through `query.period_over_period`. It is optional and independent of `GROUP_LIMIT` and `GROUP_OTHERS`. Clients must check the view's features before requesting it; servers must reject unsupported requests rather than silently omit comparisons. See [Period-over-period comparisons](#period-over-period-comparisons) for the request schema and semantics.
 
 (`ADHOC_EXPRESSIONS_IN_ORDERBY` should be self-explanatory.)
 
@@ -551,6 +554,140 @@ The response is a `SemanticResult`:
 
 Result schemas intentionally include only `name` and `type`; column metadata is discoverable from `POST /views/{view_name}`.
 
+#### Period-over-period comparisons
+
+Views declaring `PERIOD_OVER_PERIOD` accept an optional `period_over_period` object in the query. Omitting it or setting it to `null` preserves existing query behavior. Each comparison applies to every selected metric, and the response contains current values alongside the requested comparison outputs. Adding or removing `period_over_period` must not change any original result column, row membership, ordering, pagination, or row count. At least one metric and bounded time filters on the reporting axis are required for comparisons.
+
+For example, this query requests daily revenue by region and its value, difference, and fractional change compared with the preceding week:
+
+```json
+{
+    "additional_configuration": {},
+    "query": {
+        "metrics": ["sales.total_revenue"],
+        "dimensions": ["sales.order_date@day", "sales.region"],
+        "filters": [
+            {"column": "sales.order_date", "operator": ">=", "value": "2026-03-01"},
+            {"column": "sales.order_date", "operator": "<", "value": "2026-04-01"}
+        ],
+        "period_over_period": {
+            "time_dimension": "sales.order_date",
+            "timezone": "UTC",
+            "calendar": "standard",
+            "alignment": "shifted_range",
+            "comparisons": [
+                {
+                    "id": "wow",
+                    "shift": {"count": -1, "unit": "week"},
+                    "outputs": ["previous", "difference", "relative_change"]
+                }
+            ]
+        }
+    }
+}
+```
+
+`sales.order_date@day` illustrates an opaque dimension ID returned by view metadata, not an ID syntax clients may construct. The raw and day-grain variants share the same dimension `name`, with `grain: null` and `grain: {"name": "Day", "representation": "P1D"}` respectively. A server must expose distinct IDs for the variants it supports. Clients select a grouping grain by using the corresponding ID from metadata. SDKs that separate catalog dimensions from grain selections can expose these variants through their REST adapter without duplicating their catalog members.
+
+**Reporting axis and grouping.** `time_dimension` identifies the raw date or timestamp axis used to filter and shift periods. For a time series, select that axis or a supported grain variant in `query.dimensions`; the server groups by current reporting time at that grain and by the other selected dimensions. Prior values are aligned to the current reporting bucket, not returned under their original dates. For example, revenue from March 1 appears as the previous-week value on the March 8 row. The comparison date remains internal to the calculation and does not add an output grouping dimension.
+
+For a totals comparison, omit the reporting axis from `query.dimensions`. The same range and shifts still apply, but results are grouped only by the remaining dimensions (or form one aggregate row if none are selected). A query may select at most one variant of the reporting axis. Other temporal dimensions retain their ordinary grouping semantics and are not shifted.
+
+The following JSON Schema defines a non-null `period_over_period` object. Defaults apply when fields are omitted; fields inside the object do not accept `null`.
+
+```json
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["time_dimension", "comparisons"],
+    "properties": {
+        "time_dimension": {"type": "string", "minLength": 1},
+        "timezone": {"type": "string", "minLength": 1, "default": "UTC"},
+        "calendar": {"type": "string", "minLength": 1, "default": "standard"},
+        "alignment": {
+            "enum": ["shifted_range", "matched_dates"],
+            "default": "shifted_range"
+        },
+        "comparisons": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "shift"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
+                    "shift": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["count", "unit"],
+                        "properties": {
+                            "count": {"type": "integer", "not": {"const": 0}},
+                            "unit": {"enum": ["day", "week", "month", "quarter", "year"]}
+                        }
+                    },
+                    "outputs": {
+                        "type": "array",
+                        "minItems": 1,
+                        "uniqueItems": true,
+                        "items": {"enum": ["previous", "difference", "relative_change"]},
+                        "default": ["previous"]
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+**Query time filters and calendars.** The reporting range comes exclusively from ordinary `query.filters`; there is no separate PoP range. The original query computes current metrics, groups, and ranked membership exactly as it would without comparisons. For example, a February comparison uses the same `>= February 1` and `< March 1` filters as an ordinary February query.
+
+This version requires finite lower and upper `WHERE` range bounds on `time_dimension` (or its grain variants), combined with the other query filters by AND. Supported bound operators are `>`, `>=`, `<`, and `<=`; use `>= start` and `< end` for a half-open range. Range predicates compare raw values regardless of grouping grain. A missing bound is a `400` semantic error with `code: "TIME_RANGE_REQUIRED"`; producers must not infer reporting bounds from the available facts. An unbounded ordinary query remains valid without PoP.
+
+Bound literals follow the reporting dimension's ordinary filter types. For DATE comparisons, normalize exclusive lower and inclusive upper bounds to equivalent half-open day boundaries before shifting. Preserve all original filters when computing current values. `timezone` must be a valid IANA timezone name and governs comparison calendar arithmetic; it does not override the original query's grouping conventions.
+
+Negative shift counts select earlier periods; positive counts select later periods. In the `standard` calendar, shifts use local calendar arithmetic, not fixed elapsed seconds. A week is seven calendar days, a quarter is three calendar months, and standard week buckets start on Monday. Invalid destination days are clamped to the destination month's last day: March 31 shifted by one month earlier is February 28 in a non-leap year. Apply the requested count directly, rather than repeatedly shifting by one unit. Calendar arithmetic preserves local wall-clock time across daylight-saving changes; a nonexistent local time advances by the transition gap, and an ambiguous local time uses its earlier occurrence. Timestamp bucket labels must retain their UTC offset or be normalized to UTC so repeated wall-clock times remain distinguishable.
+
+The `standard` calendar is reserved and supports both alignments. Other calendar IDs identify producer-configured business or fiscal calendars. This version supports modeled calendars with `matched_dates` only. Their supported shifts and date mappings are configured by the producer, not supplied as SQL by the client; servers must reject unknown calendars, unsupported shifts, and modeled-calendar `shifted_range` requests. Configuration and calendar discovery are producer-specific and may be documented under namespaced metadata `extensions`. A producer must not silently substitute standard-calendar arithmetic for a modeled mapping. A modeled reporting axis may use an encoded date key, such as an integer `YYYYMMDD`, if the producer declares its date interpretation; query date bounds remain ISO dates.
+
+**Alignment.** The two modes intentionally answer different questions:
+
+| Alignment | Calculation |
+| --- | --- |
+| `shifted_range` | Aggregate the current reporting interval and each shifted interval independently. For a time series, intersect each current bucket with the reporting range, shift both endpoints of that clipped interval, and aggregate that comparison interval under the current bucket label. An empty shifted interval has no previous value. |
+| `matched_dates` | Aggregate at daily grain with the other selected dimensions, map each current date to its comparison date, left-join prior daily aggregates, then sum to the requested output grain. Repeated mappings contribute once per current date; a missing current date contributes neither its current value nor a mapped prior value. |
+
+`shifted_range` must evaluate the metric's definition independently in each interval, including its normal distinct-count, average, or ratio semantics. It must not obtain those metrics by summing finished daily values. Because interval endpoints are shifted independently, month-end clamping can make the sum of time-series prior values differ from a separately requested prior-period total.
+
+`matched_dates` preserves the daily self-join and reaggregation semantics of pre-authored additive growth metrics. In this version it accepts only metrics that can be summed over the daily reporting axis at the requested grouping. Servers must reject unsupported metrics, including non-additive daily averages, distinct counts, and ratios, rather than reinterpret them. Its finest reporting grain is one day; reject finer grains and partial-day date bounds. Modeled calendars require a unique anchor row per reporting date and at most one mapped comparison date per shift. Missing calendar mappings produce null prior values for the affected dates.
+
+**Filters and group membership.** In `shifted_range`, shift the reporting-axis range bounds only for comparison evaluation, retaining each bound's inclusion semantics. Other `WHERE` predicates apply to both periods without shifting. Implementations may reject additional reporting-axis predicate shapes they cannot shift correctly, but must not silently reinterpret them. Query `HAVING` filters select current-period groups after aggregation and do not independently filter out prior values. In `matched_dates`, use the dates admitted by the original query filters as anchors; apply non-time constraints to the mapped facts.
+
+Current-period groups and time buckets determine the result rows. Do not add prior-only groups, synthesize empty time buckets, or replace missing values with zero. Match non-time grouping keys with null-safe equality. For aggregate-only queries, preserve the metric's ordinary empty-input behavior. In `matched_dates`, current-date presence is evaluated for each metric's daily aggregate before comparison joins. Missing prior daily values follow normal SQL `SUM` behavior at coarser grains: ignore nulls, with null if there are no non-null contributions.
+
+When combined with `GROUP_LIMIT`, choose ranked membership once and apply the same membership to every period. Omitted or null `group_limit.filters` inherits the outer query filters unchanged. An explicit filter list replaces those ranking constraints; `[]` ranks without filters. PoP never shifts ranking filters or changes ranked membership. The ranking metric is evaluated as an ordinary metric, without PoP transformation.
+
+With `GROUP_OTHERS`, bucket all non-ranked categories into the same Others group in every period, before computing each period's metric. This includes prior-only categories in the prior Others aggregate when a current Others row exists. Compute changes from the resulting aggregates; do not sum per-category percentages. Only combinations of features declared by the view may be requested.
+
+**Result columns.** Preserve selected dimensions and current metric columns. For every requested metric, comparison, and output, add a column named `{metric.name}__pop__{comparison.id}__{output}`. Use the metric's `name` from view metadata, not its ID or display name. Comparison IDs must be unique in the request. Reject generated names that collide with any other result column; do not silently rename them.
+
+| Output | Value |
+| --- | --- |
+| `previous` | The aligned comparison-period metric value. Positive shifts still use this output name. |
+| `difference` | `current - previous`. |
+| `relative_change` | `(current - previous) / NULLIF(previous, 0)`, using fractional arithmetic. |
+
+`relative_change` is a fraction: `0.15` means a 15% increase. Its denominator is the signed previous value, not its absolute value. A null operand produces a null change, and a zero denominator produces a null relative change. The current value and prior value are computed internally even when only a change output is requested. Report actual Arrow result types; fractional changes must not use integer division.
+
+For the example above, result columns include `order_date`, `region`, `total_revenue`, `total_revenue__pop__wow__previous`, `total_revenue__pop__wow__difference`, and `total_revenue__pop__wow__relative_change`. Empty results must still describe all requested output columns in `results.schema`. Presentation metadata for prior values and differences follows the source metric; relative changes have fractional percentage semantics. No generated metric needs to be permanently registered in view metadata.
+
+Ordering, offset, and limit apply after comparisons are assembled. Generated comparison columns cannot be filter, order, or ranking targets in this version; those references continue to identify existing view members. The row-count endpoint accepts the same PoP configuration and counts rows of the same result window, not comparison columns or underlying period rows.
+
+**Execution and errors.** Clients submit all comparisons in one semantic query; they do not need to fetch and join periods themselves. SQL producers should compile them into one SQL statement with shared aggregation and calendar joins where possible. Equivalent SQL is sufficient; this contract does not require particular aliases, CTE names, or SQL text. Preserve all actual backend requests in `requests`.
+
+Return RFC 9457 problem details for unsupported capabilities, alignment/metric combinations, calendars, shifts, or execution dialects. Invalid references, malformed time bounds, duplicate comparison IDs, and output-name collisions are invalid semantic queries. Structural validation failures use `422`; semantic validation failures use `400`, with `invalid_params` identifying the relevant request fields. Never silently drop comparisons or change their alignment. Standalone to-date, trailing-window, and beginning/ending-balance calculations are outside this feature.
+
 ### `POST /views/{view_name}/row-count`
 
 Identical request body to `…/query`; returns a single-row table with a `COUNT` column.
@@ -595,6 +732,7 @@ Same shape as `compatible-metrics`, returning dimensions.
 
 ### Unreleased
 
+- Added optional `PERIOD_OVER_PERIOD` queries using the ordinary query time filters, time-series or totals grouping, standard or modeled calendar alignment, and prior values, differences, and fractional changes. Comparisons share ranked membership with `GROUP_LIMIT` and `GROUP_OTHERS`.
 - Split discovery by endpoint: `POST /views` requires a `path` array and always returns a hierarchy object; deprecated `POST /views/list` rejects `path` and always returns a flat array.
 - Semantic views may now expose a top-level, nullable `display_name` in list and metadata responses. Clients fall back to the stable `name` when it is absent, `null`, or empty.
 - Error responses now follow RFC 9457 Problem Details for HTTP APIs and should use `application/problem+json`.
@@ -616,7 +754,8 @@ corresponding endpoint:
 3. reports column types using Arrow JSON type names, including `floating` for floating-point values;
 4. omits `metadata` when empty;
 5. emits only documented top-level metadata keys and places producer-specific, experimental, or client-native metadata under `extensions`;
-6. emits RFC 9457 problem details for error responses.
+6. emits RFC 9457 problem details for error responses;
+7. when declaring `PERIOD_OVER_PERIOD`, honors the requested alignment, grouping, output columns, and shared ranking semantics, and rejects unsupported comparison requests explicitly.
 
 A client is conformant if it:
 
@@ -624,4 +763,5 @@ A client is conformant if it:
 2. resolves result column metadata from `POST /views/{view_name}` and treats `results.schema` as tabular output only;
 3. tolerates absent `metadata` and absent nested metadata objects;
 4. ignores unknown extension namespaces and unknown fields inside known extension namespaces;
-5. treats `metadata.filter` as advisory UI metadata and uses the query `filters` payload for query semantics.
+5. treats `metadata.filter` as advisory UI metadata and uses the query `filters` payload for query semantics;
+6. checks `PERIOD_OVER_PERIOD` support before requesting comparisons, selects a reporting-axis grain variant for time series, and derives generated column names from metric names and comparison IDs.

@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from superset_core.semantic_layers.types import (
     Operator,
     OrderDirection,
+    PeriodAlignment,
+    PeriodOutput,
+    PeriodShiftUnit,
     PredicateType,
 )
 
@@ -53,7 +56,42 @@ class GroupLimitPayload(_Model):
     metric: str | None = None
     direction: OrderDirection = OrderDirection.DESC
     group_others: bool = False
-    filters: list[FilterPayload] = Field(default_factory=list)
+    filters: list[FilterPayload] | None = None
+
+
+class PeriodShiftPayload(_Model):
+    count: StrictInt
+    unit: PeriodShiftUnit
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def nonzero_count(cls, value: int) -> int:
+        if type(value) is not int or value == 0:
+            raise ValueError("Shift count must be a nonzero integer")
+        return value
+
+
+class PeriodComparisonPayload(_Model):
+    id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
+    shift: PeriodShiftPayload
+    outputs: list[PeriodOutput] = Field(
+        default_factory=lambda: [PeriodOutput.PREVIOUS], min_length=1
+    )
+
+    @field_validator("outputs")
+    @classmethod
+    def unique_outputs(cls, value: list[PeriodOutput]) -> list[PeriodOutput]:
+        if len(set(value)) != len(value):
+            raise ValueError("Comparison outputs must be unique")
+        return value
+
+
+class PeriodOverPeriodPayload(_Model):
+    time_dimension: str = Field(min_length=1)
+    comparisons: list[PeriodComparisonPayload] = Field(min_length=1)
+    timezone: str = Field(default="UTC", min_length=1)
+    calendar: str = Field(default="standard", min_length=1)
+    alignment: PeriodAlignment = PeriodAlignment.SHIFTED_RANGE
 
 
 class QueryPayload(_Model):
@@ -64,6 +102,7 @@ class QueryPayload(_Model):
     limit: int | None = None
     offset: int | None = None
     group_limit: GroupLimitPayload | None = None
+    period_over_period: PeriodOverPeriodPayload | None = None
 
 
 class QueryRequest(ViewRequest):
