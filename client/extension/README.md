@@ -11,10 +11,21 @@ The extension receives `OAuth2Credentials` from the host for queries and schema
 discovery; it does not read token storage or register an OAuth callback.
 
 This extension requires the Superset SDK with `OAuth2Config`,
-`OAuth2Credentials` and `ExecutionMethod.PERSONAL_OAUTH2`. Manual access-token
+`OAuth2Credentials`, `ExecutionMethod.PERSONAL_OAUTH2`, and the catalog
+`Dimension` / `DimensionSelection` interfaces. Manual access-token
 connections continue using `ExecutionMethod.CONNECTION`. Hierarchy discovery
 runs only with resolved credentials. Semantic API requests use the host
 transport, the configured timeout, and a 64 MiB response limit.
+
+REST dimension variants with the same stable member name appear as one Superset
+dimension with its supported time grains. The extension preserves each variant's
+opaque ID when sending queries, filters, ordering, group limits, value lookups,
+and compatibility requests. Compatibility responses can narrow available grains
+without changing the member's identity. Native selection is available only when
+the API exposes an ungrained variant. A grain-only member with one supported
+grain uses that grain by default; with several grains it requires an explicit
+choice. The REST filter schema cannot express grouped OR predicates, so those
+queries are rejected rather than changing their meaning.
 
 ## Configuration
 
