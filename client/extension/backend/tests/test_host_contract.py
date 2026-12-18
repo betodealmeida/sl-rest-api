@@ -17,9 +17,10 @@
 
 """Exercise the provider entry points with the current host SDK contract."""
 
+# ruff: noqa: S105, S106 -- deterministic OAuth test credentials
+
 from datetime import date
 from time import monotonic
-from unittest.mock import Mock
 
 import pytest
 from betodealmeida.semantic_layer_api.client import APIClient, APIClientError
@@ -27,6 +28,7 @@ from betodealmeida.semantic_layer_api.layer import APISemanticLayer
 from superset_core.semantic_layers.config import SemanticCredentialReadiness
 from superset_core.semantic_layers.context import SemanticCredentials
 from superset_core.semantic_layers.layer import SemanticLayerAuthenticationRequiredError
+from superset_core.semantic_layers.oauth2 import OAuth2Credentials
 from superset_core.semantic_layers.transport import (
     ProviderRequestError,
     ProviderRequestFailure,
@@ -40,10 +42,6 @@ from test_discovery import configuration, response
 def test_unresolved_schema_never_looks_up_credentials_or_uses_network(
     monkeypatch, transport, runtime, auth_type
 ):
-    lookup = Mock(side_effect=AssertionError("Unexpected credential lookup"))
-    monkeypatch.setattr(
-        "betodealmeida.semantic_layer_api.layer.has_usable_credentials", lookup
-    )
     config = configuration(
         auth_type=auth_type,
         client_id="client",
@@ -60,21 +58,15 @@ def test_unresolved_schema_never_looks_up_credentials_or_uses_network(
         schema = APISemanticLayer.get_configuration_schema(config, **kwargs)
     assert schema["properties"]["hierarchy_0"]["default"] == "sales"
     assert schema["properties"]["hierarchy_0"]["readOnly"] is True
-    lookup.assert_not_called()
     transport.request.assert_not_called()
 
 
 @pytest.mark.parametrize("readiness", list(SemanticCredentialReadiness))
 def test_schema_without_configuration_is_static(monkeypatch, transport, readiness):
-    lookup = Mock(side_effect=AssertionError("Unexpected credential lookup"))
-    monkeypatch.setattr(
-        "betodealmeida.semantic_layer_api.layer.has_usable_credentials", lookup
-    )
     schema = APISemanticLayer.get_configuration_schema(
         transport=transport, readiness=readiness
     )
     assert schema["properties"]["client_secret"]["writeOnly"] is True
-    lookup.assert_not_called()
     transport.request.assert_not_called()
 
 
@@ -122,9 +114,11 @@ def test_binding_reaches_saved_and_discovered_views(binding, transport):
 
 
 def test_nonconnection_credentials_do_not_fall_back(binding):
-    with pytest.raises(ValueError, match="connection credentials"):
+    with pytest.raises(ValueError, match="Unsupported host credentials"):
         APISemanticLayer.from_configuration(
-            {}, credentials=SemanticCredentials(), **binding
+            configuration().model_dump(mode="json") | {"access_token": "test-token"},
+            credentials=SemanticCredentials(),
+            **binding,
         )
 
 
@@ -144,20 +138,15 @@ def test_request_is_bounded_and_serializes_values(transport):
 @pytest.mark.parametrize("status", [401, 302])
 @pytest.mark.parametrize("auth_type", ["oauth2", "access_token"])
 def test_authentication_rejections(monkeypatch, transport, status, auth_type):
-    monkeypatch.setattr(
-        "betodealmeida.semantic_layer_api.client.get_access_token",
-        lambda config: "personal-token",
-    )
-    discard = Mock()
-    monkeypatch.setattr(
-        "betodealmeida.semantic_layer_api.client.discard_token", discard
-    )
     transport.request.side_effect = ProviderRequestError(
         ProviderRequestFailure.HTTP_STATUS, status=status
     )
     client = APIClient(
         configuration(auth_type=auth_type, client_id="client", client_secret="secret"),
         transport=transport,
+        credentials=OAuth2Credentials(access_token="personal-token")
+        if auth_type == "oauth2"
+        else None,
     )
     error = (
         SemanticLayerAuthenticationRequiredError
@@ -166,7 +155,6 @@ def test_authentication_rejections(monkeypatch, transport, status, auth_type):
     )
     with pytest.raises(error):
         client.browse([])
-    assert discard.call_count == (1 if auth_type == "oauth2" else 0)
 
 
 @pytest.mark.parametrize(

@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-import json
+import json  # noqa: TID251 -- extension tests do not depend on the host JSON utility
 
 import pytest
 from betodealmeida.semantic_layer_api.client import APIClient, APIClientError
@@ -55,7 +55,12 @@ def response(payload: object) -> ProviderResponse:
 
 class FakeClient:
     def __init__(
-        self, configuration, additional_configuration=None, *, transport=None
+        self,
+        configuration,
+        additional_configuration=None,
+        *,
+        transport=None,
+        credentials=None,
     ) -> None:
         self.additional_configuration = additional_configuration or {}
 

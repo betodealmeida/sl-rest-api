@@ -23,9 +23,11 @@ from collections.abc import Mapping
 from time import monotonic
 from typing import Any, cast
 
+from superset_core.semantic_layers.context import SemanticCredentials
 from superset_core.semantic_layers.layer import (
     SemanticLayerAuthenticationRequiredError,
 )
+from superset_core.semantic_layers.oauth2 import OAuth2Credentials
 from superset_core.semantic_layers.transport import (
     ProviderRequestError,
     ProviderTransport,
@@ -33,7 +35,6 @@ from superset_core.semantic_layers.transport import (
 )
 
 from .configuration import APIConfiguration
-from .oauth import ACTION_ID, discard_token, get_access_token
 
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 # Bound even query responses; an excessive result must be narrowed by the caller.
@@ -67,7 +68,9 @@ class APIClient:
         additional_configuration: Mapping[str, Any] | None = None,
         *,
         transport: ProviderTransport,
+        credentials: SemanticCredentials | None = None,
     ) -> None:
+        self.credentials = credentials
         self.configuration = configuration
         self.transport = transport
         self.additional_configuration: dict[str, Any] = {}
@@ -186,7 +189,12 @@ class APIClient:
                 raise APIClientError("An access token is required.")
             token = secret.get_secret_value()
         else:
-            token = get_access_token(self.configuration)
+            if (
+                not isinstance(self.credentials, OAuth2Credentials)
+                or not self.credentials.access_token
+            ):
+                raise SemanticLayerAuthenticationRequiredError("oauth2")
+            token = self.credentials.access_token
         try:
             response = self.transport.request(
                 "Semantic Layer API",
@@ -202,9 +210,8 @@ class APIClient:
         except ProviderRequestError as ex:
             if ex.status == 401 or ex.status in _REDIRECT_STATUSES:
                 if self.configuration.auth_type == "oauth2":
-                    discard_token(self.configuration)
                     raise SemanticLayerAuthenticationRequiredError(
-                        ACTION_ID,
+                        "oauth2",
                         "Semantic Layer API authentication is required.",
                     ) from ex
                 raise APIClientError(

@@ -21,25 +21,35 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
 import pyarrow as pa
+from superset_core.semantic_layers.errors import (
+    SemanticQueryErrorCode,
+    SemanticQueryRejectedError,
+)
 from superset_core.semantic_layers.types import (
     AggregationType,
     Dimension,
+    DimensionSelection,
     Filter,
+    FilterExpression,
     Grain,
+    GrainDefault,
     Grains,
     Metric,
+    Operator,
     SemanticQuery,
     SemanticRequest,
     SemanticResult,
+    catalog_selection,
 )
 from superset_core.semantic_layers.view import SemanticView, SemanticViewFeature
 
-from .client import APIClient
+from .client import APIClient, APIClientError
 
 _TYPE_MAP: dict[str, pa.DataType] = {
     "bool": pa.bool_(),
@@ -103,6 +113,7 @@ class APISemanticView(SemanticView):
         )
         self._dimensions: set[Dimension] | None = None
         self._metrics: set[Metric] | None = None
+        self._selection_ids: dict[tuple[str, Grain | None], str] = {}
 
     def uid(self) -> str:
         return self._uid
@@ -117,88 +128,242 @@ class APISemanticView(SemanticView):
 
     def get_values(
         self,
-        dimension: Dimension,
+        dimension: DimensionSelection,
         filters: set[Filter] | None = None,
     ) -> SemanticResult:
         payload = self._client.values(
             self.name,
-            dimension.id,
-            [_filter_payload(item) for item in filters or set()],
+            self._member_id(dimension),
+            [self._filter_payload(item) for item in filters or set()],
         )
         return _semantic_result(payload)
 
     def get_table(self, query: SemanticQuery) -> SemanticResult:
-        return _semantic_result(self._client.query(self.name, _query_payload(query)))
+        return _semantic_result(
+            self._client.query(self.name, self._query_payload(query))
+        )
 
     def get_row_count(self, query: SemanticQuery) -> SemanticResult:
         return _semantic_result(
-            self._client.row_count(self.name, _query_payload(query))
+            self._client.row_count(self.name, self._query_payload(query))
         )
 
     def get_compatible_metrics(
         self,
         selected_metrics: set[Metric],
-        selected_dimensions: set[Dimension],
+        selected_dimensions: set[DimensionSelection],
     ) -> set[Metric]:
         metrics = {metric.id: metric for metric in self.get_metrics()}
         payloads = self._client.compatible(
             self.name,
             "metrics",
-            [metric.id for metric in selected_metrics],
-            [dimension.id for dimension in selected_dimensions],
+            [self._member_id(metric) for metric in selected_metrics],
+            [self._member_id(dimension) for dimension in selected_dimensions],
         )
         return {metrics[item["id"]] for item in payloads if item.get("id") in metrics}
 
     def get_compatible_dimensions(
         self,
         selected_metrics: set[Metric],
-        selected_dimensions: set[Dimension],
+        selected_dimensions: set[DimensionSelection],
     ) -> set[Dimension]:
-        dimensions = {dimension.id: dimension for dimension in self.get_dimensions()}
+        dimensions = self.get_dimensions()
         payloads = self._client.compatible(
             self.name,
             "dimensions",
-            [metric.id for metric in selected_metrics],
-            [dimension.id for dimension in selected_dimensions],
+            [self._member_id(metric) for metric in selected_metrics],
+            [self._member_id(dimension) for dimension in selected_dimensions],
         )
+        allowed_ids = {str(item["id"]) for item in payloads if "id" in item}
+        narrowed = set()
+        for dimension in dimensions:
+            variants = {
+                grain
+                for (name, grain), remote_id in self._selection_ids.items()
+                if name == dimension.name and remote_id in allowed_ids
+            }
+            if variants:
+                narrowed.add(_with_support(dimension, variants))
+        return narrowed
+
+    def _member_id(
+        self,
+        member: object,
+        dimensions: set[Dimension] | None = None,
+    ) -> str:
+        """Resolve only provider-owned members to opaque REST selection IDs."""
+        if isinstance(member, DimensionSelection):
+            selected = catalog_selection(
+                member, self.get_dimensions() if dimensions is None else dimensions
+            )
+            return self._selection_ids[(selected.name, selected.grain)]
+        if isinstance(member, Metric):
+            for metric in self.get_metrics():
+                if (metric.name, metric.id) == (member.name, member.id):
+                    return metric.id
+        raise SemanticQueryRejectedError(SemanticQueryErrorCode.INVALID_QUERY)
+
+    def _filter_payload(
+        self, filter_: FilterExpression, dimensions: set[Dimension] | None = None
+    ) -> dict[str, Any]:
+        """Translate supported predicates without changing their boolean meaning."""
+        if not isinstance(filter_, Filter) or filter_.operator is Operator.ADHOC:
+            raise SemanticQueryRejectedError(SemanticQueryErrorCode.UNSUPPORTED_QUERY)
+        if filter_.operator in {
+            Operator.GREATER_THAN,
+            Operator.GREATER_THAN_OR_EQUAL,
+            Operator.LESS_THAN,
+            Operator.LESS_THAN_OR_EQUAL,
+        }:
+            dimensions = None
         return {
-            dimensions[item["id"]] for item in payloads if item.get("id") in dimensions
+            "type": filter_.type.value,
+            "column": self._member_id(filter_.column, dimensions)
+            if filter_.column
+            else None,
+            "operator": filter_.operator.value,
+            "value": filter_.value,
         }
+
+    def _query_payload(self, query: SemanticQuery) -> dict[str, Any]:
+        """Bind query operands to contextual support and serialize REST IDs."""
+        self.validate_selection_version(query.selection_identity_version)
+        dimensions = self.get_compatible_dimensions(
+            set(query.metrics), set(query.dimensions)
+        )
+        payload: dict[str, Any] = {
+            "metrics": [self._member_id(metric) for metric in query.metrics],
+            "dimensions": [
+                self._member_id(item, dimensions) for item in query.dimensions
+            ],
+            "filters": [
+                self._filter_payload(item, dimensions)
+                for item in query.filters or set()
+            ],
+            "order": [
+                {
+                    "by": self._member_id(element, dimensions),
+                    "direction": direction.value,
+                }
+                for element, direction in query.order or []
+            ],
+            "limit": query.limit,
+            "offset": query.offset,
+        }
+        if query.group_limit is not None:
+            group = query.group_limit
+            payload["group_limit"] = {
+                "dimensions": [
+                    self._member_id(item, dimensions) for item in group.dimensions
+                ],
+                "top": group.top,
+                "metric": self._member_id(group.metric) if group.metric else None,
+                "direction": group.direction.value,
+                "group_others": group.group_others,
+                "filters": [
+                    self._filter_payload(item, dimensions)
+                    for item in group.filters or set()
+                ],
+            }
+        return payload
 
     def _load_metadata(self) -> None:
         if self._payload is not None:
             return
-        self._payload = self._client.get_view(self.name)
-        self._uid = str(self._payload.get("uid", self._uid))
-        if self._payload.get("display_name"):
-            self.display_name = str(self._payload["display_name"])
-        self.features = _features(self._payload.get("features", []))
-        self._dimensions = {
-            _dimension(item)
-            for item in self._payload.get("dimensions", [])
-            if isinstance(item, Mapping)
-        }
-        self._metrics = {
+        payload = self._client.get_view(self.name)
+        dimensions, selection_ids = _dimensions(payload.get("dimensions", []))
+        metrics = {
             _metric(item)
-            for item in self._payload.get("metrics", [])
+            for item in payload.get("metrics", [])
             if isinstance(item, Mapping)
         }
+        if len({metric.name for metric in metrics}) != len(metrics) or (
+            {metric.name for metric in metrics}
+            & {dimension.name for dimension in dimensions}
+        ):
+            raise APIClientError("The API returned ambiguous member names.")
+        self._uid = str(payload.get("uid", self._uid))
+        if payload.get("display_name"):
+            self.display_name = str(payload["display_name"])
+        self.features = _features(payload.get("features", []))
+        self._dimensions = dimensions
+        self._selection_ids = selection_ids
+        self._metrics = metrics
+        self._payload = payload
 
 
 def _features(values: Any) -> frozenset[SemanticViewFeature]:
     known = {feature.value: feature for feature in SemanticViewFeature}
-    return frozenset(known[value] for value in values if value in known)
+    return frozenset(
+        known[value]
+        for value in values
+        if value in known and value != "ADHOC_EXPRESSIONS_IN_ORDERBY"
+    )
+
+
+def _with_support(dimension: Dimension, variants: set[Grain | None]) -> Dimension:
+    """Derive defaults within the support exposed by the remote variants."""
+    grains = frozenset(grain for grain in variants if grain is not None)
+    default = (
+        GrainDefault.NATIVE
+        if None in variants
+        else next(iter(grains))
+        if len(grains) == 1
+        else GrainDefault.REJECT
+    )
+    return replace(
+        dimension,
+        grains=grains,
+        allows_default_grain=None in variants,
+        omitted_grain=default,
+        ungrained_filter=default,
+    )
+
+
+def _dimensions(
+    payloads: list[Mapping[str, Any]],
+) -> tuple[set[Dimension], dict[tuple[str, Grain | None], str]]:
+    """Coalesce wire variants by stable name, retaining their opaque IDs."""
+    members: dict[str, Dimension] = {}
+    selection_ids: dict[tuple[str, Grain | None], str] = {}
+    remote_ids: set[str] = set()
+    for payload in sorted(payloads, key=lambda item: str(item["id"])):
+        dimension = _dimension(payload)
+        raw_grain = payload.get("grain")
+        grain = None
+        if raw_grain is not None:
+            if not isinstance(raw_grain, Mapping) or not raw_grain.get(
+                "representation"
+            ):
+                raise APIClientError(
+                    "The API returned invalid dimension grain metadata."
+                )
+            grain = Grains.get(
+                str(raw_grain["representation"]),
+                str(raw_grain.get("name") or raw_grain["representation"]),
+            )
+        key = (dimension.name, grain)
+        if key in selection_ids or dimension.id in remote_ids:
+            raise APIClientError("The API returned ambiguous dimension variants.")
+        previous = members.setdefault(dimension.name, dimension)
+        if (previous.type, previous.definition) != (
+            dimension.type,
+            dimension.definition,
+        ):
+            raise APIClientError("The API returned inconsistent dimension variants.")
+        selection_ids[key] = dimension.id
+        remote_ids.add(dimension.id)
+    dimensions = {
+        _with_support(
+            member, {grain for name, grain in selection_ids if name == member.name}
+        )
+        for member in members.values()
+    }
+    return dimensions, selection_ids
 
 
 def _dimension(payload: Mapping[str, Any]) -> Dimension:
     metadata, display_name = _metadata(payload)
-    grain_payload = payload.get("grain")
-    grain: Grain | None = None
-    if isinstance(grain_payload, Mapping) and grain_payload.get("representation"):
-        grain = Grains.get(
-            str(grain_payload["representation"]),
-            str(grain_payload.get("name") or grain_payload["representation"]),
-        )
     return Dimension(
         id=str(payload["id"]),
         name=str(payload["name"]),
@@ -213,7 +378,6 @@ def _dimension(payload: Mapping[str, Any]) -> Dimension:
             if payload.get("description") is not None
             else None
         ),
-        grain=grain,
         verbose_name=display_name,
         metadata=metadata,
     )
@@ -265,41 +429,6 @@ def _d3format(metadata: Mapping[str, Any]) -> str | None:
 
 def _arrow_type(value: str) -> pa.DataType:
     return _TYPE_MAP.get(value.split("[", maxsplit=1)[0].lower(), pa.string())
-
-
-def _query_payload(query: SemanticQuery) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "metrics": [metric.id for metric in query.metrics],
-        "dimensions": [dimension.id for dimension in query.dimensions],
-        "filters": [_filter_payload(item) for item in query.filters or set()],
-        "order": [
-            {"by": element.id, "direction": direction.value}
-            for element, direction in query.order or []
-        ],
-        "limit": query.limit,
-        "offset": query.offset,
-    }
-    if query.group_limit is not None:
-        payload["group_limit"] = {
-            "dimensions": [item.id for item in query.group_limit.dimensions],
-            "top": query.group_limit.top,
-            "metric": query.group_limit.metric.id if query.group_limit.metric else None,
-            "direction": query.group_limit.direction.value,
-            "group_others": query.group_limit.group_others,
-            "filters": [
-                _filter_payload(item) for item in query.group_limit.filters or set()
-            ],
-        }
-    return payload
-
-
-def _filter_payload(filter_: Filter) -> dict[str, Any]:
-    return {
-        "type": filter_.type.value,
-        "column": filter_.column.id if filter_.column else None,
-        "operator": filter_.operator.value,
-        "value": filter_.value,
-    }
 
 
 def _semantic_result(payload: Mapping[str, Any]) -> SemanticResult:

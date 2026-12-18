@@ -15,214 +15,155 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from __future__ import annotations
+"""Host-managed personal OAuth declaration and typed credential propagation."""
 
-from types import SimpleNamespace
-from unittest.mock import Mock
-from urllib.parse import parse_qs, urlparse
+# ruff: noqa: S105, S106 -- deterministic OAuth test credentials
+
+from typing import Any
 
 import pytest
-from betodealmeida.semantic_layer_api import oauth
+from betodealmeida.semantic_layer_api.client import APIClient
 from betodealmeida.semantic_layer_api.configuration import APIConfiguration
-from flask import Flask
+from betodealmeida.semantic_layer_api.layer import APISemanticLayer
+from superset_core.semantic_layers.config import SemanticCredentialReadiness
+from superset_core.semantic_layers.context import ExecutionMethod
+from superset_core.semantic_layers.layer import SemanticLayerAuthenticationRequiredError
+from superset_core.semantic_layers.oauth2 import OAuth2Credentials
+from test_discovery import response
 
 
-class MemorySecrets:
-    def __init__(self) -> None:
-        self.values: dict[str, object] = {}
-
-    def get(self, key: str) -> object | None:
-        return self.values.get(key)
-
-    def set(self, key: str, value: object) -> None:
-        self.values[key] = value
-
-    def remove(self, key: str) -> None:
-        self.values.pop(key, None)
-
-
-def configuration() -> APIConfiguration:
-    return APIConfiguration(
-        api_url="https://semantic-layer.example.test/api",
-        client_id="client-id",
-        client_secret="client-secret",  # noqa: S106
-        scope="views.read",
-    )
-
-
-def context(secrets: MemorySecrets) -> SimpleNamespace:
-    return SimpleNamespace(
-        extension=SimpleNamespace(
-            publisher="betodealmeida",
-            name="semantic-layer-api",
-        ),
-        storage=SimpleNamespace(secrets=secrets),
-    )
-
-
-def test_authorization_and_callback_store_a_personal_token(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    secrets = MemorySecrets()
-    monkeypatch.setattr(oauth, "get_context", lambda: context(secrets))
-    monkeypatch.setattr(oauth.secrets, "token_urlsafe", lambda _: "state-value")
-    app = Flask(__name__)
-
-    with app.test_request_context("/", base_url="https://superset.example.test"):
-        return_url = (
-            "https://superset.example.test/api/v1/semantic_layer/oauth2/complete/flow"
-        )
-        authorization_url = oauth.start_authorization(configuration(), return_url)
-
-    query = parse_qs(urlparse(authorization_url).query)
-    assert query == {
-        "response_type": ["code"],
-        "client_id": ["client-id"],
-        "redirect_uri": [
-            "https://superset.example.test/extensions/betodealmeida/"
-            "semantic-layer-api/oauth/callback"
-        ],
-        "state": ["state-value"],
-        "scope": ["views.read"],
-    }
-
-    monkeypatch.setattr(
-        oauth,
-        "_request_token",
-        lambda url, data, timeout: {
-            "access_token": "personal-access-token",
-            "refresh_token": "personal-refresh-token",
-        },
-    )
-    assert (
-        secrets.values[oauth.pending_secret_key("state-value")]["return_url"]
-        == return_url
-    )
-    assert (
-        oauth.exchange_authorization_code("authorization-code", "state-value")
-        == return_url
-    )
-
-    key = oauth.credential_secret_key(configuration())
-    assert secrets.values[key] == {
-        "access_token": "personal-access-token",
-        "refresh_token": "personal-refresh-token",
-    }
-    assert oauth.pending_secret_key("state-value") not in secrets.values
-
-
-def test_expired_access_token_is_refreshed(monkeypatch) -> None:
-    secrets = MemorySecrets()
-    config = configuration()
-    secrets.set(
-        oauth.credential_secret_key(config),
+def configuration(**overrides: Any) -> APIConfiguration:
+    """Build a complete personal OAuth configuration without stored tokens."""
+    return APIConfiguration.model_validate(
         {
-            "access_token": "expired",
-            "refresh_token": "refresh-token",
-            "expires_at": 0,
-        },
-    )
-    monkeypatch.setattr(oauth, "get_context", lambda: context(secrets))
-    monkeypatch.setattr(
-        oauth,
-        "_request_token",
-        lambda url, data, timeout: {"access_token": "refreshed"},
+            "api_url": "https://semantic-layer.example.test/api",
+            "client_id": "client-id",
+            "client_secret": "client-secret",
+            "scope": "views.read queries.execute",
+            **overrides,
+        }
     )
 
-    assert oauth.get_access_token(config) == "refreshed"
-    assert secrets.values[oauth.credential_secret_key(config)] == {
-        "access_token": "refreshed",
-        "refresh_token": "refresh-token",
+
+def test_oauth_declaration_preserves_client_auth_and_resource_binding() -> None:
+    """Superset receives all issuer/client/resource settings needed to own OAuth."""
+    settings = APISemanticLayer.get_oauth2_config(configuration())
+    assert settings is not None
+    assert (
+        settings.authorization_url
+        == "https://semantic-layer.example.test/api/authorize"
+    )
+    assert settings.token_url == "https://semantic-layer.example.test/api/token"
+    assert settings.client_auth == "client_secret_post"
+    assert settings.scopes == ("views.read", "queries.execute")
+    assert settings.resource_origins == ("https://semantic-layer.example.test/api",)
+    assert settings.client_secret == "client-secret"
+    assert "client-secret" not in repr(settings)
+    assert APISemanticLayer.supported_execution_methods == frozenset(
+        {
+            ExecutionMethod.CONNECTION,
+            ExecutionMethod.PERSONAL_OAUTH2,
+        }
+    )
+
+
+def test_access_token_mode_does_not_declare_personal_oauth() -> None:
+    """Manual tokens continue using the connection-credential execution method."""
+    assert APISemanticLayer.get_oauth2_config() is None
+    assert (
+        APISemanticLayer.get_oauth2_config(
+            configuration(auth_type="access_token", access_token="manual")
+        )
+        is None
+    )
+
+
+def test_oauth_endpoint_overrides_are_declared() -> None:
+    """Explicit identity-provider endpoints are preserved."""
+    settings = APISemanticLayer.get_oauth2_config(
+        configuration(
+            authorization_url="https://identity.example/authorize",
+            token_url="https://identity.example/token",
+        )
+    )
+    assert settings is not None
+    assert settings.authorization_url == "https://identity.example/authorize"
+    assert settings.token_url == "https://identity.example/token"
+
+
+def test_personal_credentials_reach_saved_and_discovered_views(
+    binding: dict[str, Any], transport: Any
+) -> None:
+    """Every view client uses the exact personal token supplied by Superset."""
+    credentials = OAuth2Credentials(access_token="host-personal-token")
+    layer = APISemanticLayer.from_configuration(
+        configuration().model_dump(mode="python"),
+        credentials=credentials,
+        **binding,
+    )
+    transport.request.return_value = response(
+        {"hierarchy": {"next": None}, "views": [{"name": "sales"}]}
+    )
+    discovered = next(iter(layer.get_semantic_views({})))
+    saved = layer.get_semantic_view("sales", {})
+    transport.request.return_value = response(
+        {"name": "sales", "metrics": [], "dimensions": []}
+    )
+    discovered.get_metrics()
+    saved.get_metrics()
+    for call in transport.request.call_args_list:
+        assert call.kwargs["headers"]["Authorization"] == "Bearer host-personal-token"
+
+
+@pytest.mark.parametrize("runtime", [False, True])
+def test_personal_credentials_reach_schema_discovery(
+    transport: Any, runtime: bool
+) -> None:
+    """Connect-before-Save and saved-view discovery use the typed host channel."""
+    transport.request.return_value = response(
+        {
+            "hierarchy": {
+                "next": {"id": "namespace", "display_name": "Namespace"},
+                "values": ["sales"],
+            },
+            "views": [],
+        }
+    )
+    hook = (
+        APISemanticLayer.get_runtime_schema
+        if runtime
+        else APISemanticLayer.get_configuration_schema
+    )
+    schema = hook(
+        configuration(),
+        transport=transport,
+        readiness=SemanticCredentialReadiness.RESOLVED,
+        credentials=OAuth2Credentials(access_token="host-personal-token"),
+    )
+    assert schema["properties"]["hierarchy_0"]["enum"] == ["sales"]
+    assert transport.request.call_args.kwargs["headers"] == {
+        "Authorization": "Bearer host-personal-token"
     }
 
 
-def test_credential_key_is_stable_and_separates_clients() -> None:
-    first = configuration()
-    same = configuration()
-    other = configuration().model_copy(update={"client_id": "another-client"})
-
-    assert oauth.credential_secret_key(first) == oauth.credential_secret_key(same)
-    assert oauth.credential_secret_key(first) != oauth.credential_secret_key(other)
-
-
-def test_concurrent_authorizations_keep_their_completion_urls(
-    monkeypatch: pytest.MonkeyPatch,
+def test_personal_execution_without_host_credentials_refuses_fallback(
+    binding: dict[str, Any], transport: Any
 ) -> None:
-    """Completing one attempt must not consume another tab's pending state."""
-    secrets = MemorySecrets()
-    monkeypatch.setattr(oauth, "get_context", lambda: context(secrets))
-    states = iter(["first-state", "second-state"])
-    monkeypatch.setattr(oauth.secrets, "token_urlsafe", lambda _: next(states))
-    monkeypatch.setattr(
-        oauth, "_request_token", lambda *args: {"access_token": "token"}
+    """A manual token present in OAuth configuration cannot replace a personal grant."""
+    config = configuration(access_token="must-not-be-used")
+    with pytest.raises(SemanticLayerAuthenticationRequiredError):
+        APISemanticLayer.from_configuration(config.model_dump(mode="python"), **binding)
+    with pytest.raises(SemanticLayerAuthenticationRequiredError):
+        APIClient(config, transport=transport).browse([])
+    transport.request.assert_not_called()
+
+
+def test_resolved_oauth_schema_without_grant_stays_static(transport: Any) -> None:
+    """Readiness alone does not authorize personal schema discovery."""
+    schema = APISemanticLayer.get_configuration_schema(
+        configuration(),
+        transport=transport,
+        readiness=SemanticCredentialReadiness.RESOLVED,
     )
-    app = Flask(__name__)
-    first_url = "https://superset.example.test/complete/first"
-    second_url = "https://superset.example.test/complete/second"
-    with app.test_request_context("/", base_url="https://superset.example.test"):
-        oauth.start_authorization(configuration(), first_url)
-        oauth.start_authorization(configuration(), second_url)
-    assert oauth.exchange_authorization_code("code-1", "first-state") == first_url
-    assert oauth.pending_secret_key("second-state") in secrets.values
-    assert oauth.exchange_authorization_code("code-2", "second-state") == second_url
-    assert not any(key.startswith(oauth.PENDING_KEY_PREFIX) for key in secrets.values)
-
-
-@pytest.mark.parametrize("failure", ["unknown", "mismatch", "expired"])
-def test_invalid_state_does_not_exchange_a_code(
-    monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    """Invalid or expired state cannot store tokens or produce a completion URL."""
-    secrets = MemorySecrets()
-    monkeypatch.setattr(oauth, "get_context", lambda: context(secrets))
-    monkeypatch.setattr(oauth.secrets, "token_urlsafe", lambda _: "state-value")
-    request_token = Mock()
-    monkeypatch.setattr(oauth, "_request_token", request_token)
-    app = Flask(__name__)
-    with app.test_request_context("/"):
-        oauth.start_authorization(configuration())
-    pending_key = oauth.pending_secret_key("state-value")
-    pending = secrets.values[pending_key]
-    if failure == "expired":
-        pending["created_at"] = 0
-    elif failure == "mismatch":
-        pending["state"] = "different-state"
-    state = "unknown-state" if failure == "unknown" else "state-value"
-    with pytest.raises(oauth.OAuth2ExchangeError):
-        oauth.exchange_authorization_code("code", state)
-    request_token.assert_not_called()
-    assert oauth.credential_secret_key(configuration()) not in secrets.values
-    if failure == "expired":
-        assert pending_key not in secrets.values
-
-
-def test_callback_state_is_single_use(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A consumed authorization attempt cannot be replayed."""
-    secrets = MemorySecrets()
-    monkeypatch.setattr(oauth, "get_context", lambda: context(secrets))
-    monkeypatch.setattr(oauth.secrets, "token_urlsafe", lambda _: "state-value")
-    request_token = Mock(return_value={"access_token": "token"})
-    monkeypatch.setattr(oauth, "_request_token", request_token)
-    app = Flask(__name__)
-    with app.test_request_context("/"):
-        oauth.start_authorization(configuration())
-    assert oauth.exchange_authorization_code("code", "state-value") is None
-    with pytest.raises(oauth.OAuth2ExchangeError):
-        oauth.exchange_authorization_code("code", "state-value")
-    request_token.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    "return_url", ["https://other.example/complete", "//other.example/complete"]
-)
-def test_authorization_rejects_an_external_completion_url(
-    monkeypatch: pytest.MonkeyPatch, return_url: str
-) -> None:
-    """Only the initiating Superset origin can receive a completion redirect."""
-    secrets = MemorySecrets()
-    monkeypatch.setattr(oauth, "get_context", lambda: context(secrets))
-    app = Flask(__name__)
-    with app.test_request_context("/", base_url="https://superset.example.test"):
-        with pytest.raises(ValueError, match="Superset origin"):
-            oauth.start_authorization(configuration(), return_url)
-    assert secrets.values == {}
+    assert schema["properties"]["hierarchy_0"]["readOnly"] is True
+    transport.request.assert_not_called()

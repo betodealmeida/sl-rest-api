@@ -17,5 +17,4 @@
 
 """Auto-discovered backend entrypoint for the Semantic Layer API extension."""
 
-from .api import OAuthAPI  # noqa: F401
 from .layer import APISemanticLayer  # noqa: F401
